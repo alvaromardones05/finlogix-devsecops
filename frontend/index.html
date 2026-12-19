@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LogixPortal — FinLogix Austral SpA</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="container">
+    <header class="card header">
+      <div>
+        <h1>LogixPortal</h1>
+        <p class="subtitle">FinLogix Austral SpA · Liquidaciones y Trazabilidad</p>
+      </div>
+      <span id="session-badge" class="badge badge-off">No autenticado</span>
+    </header>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>Estado del servicio (/health)</h2>
+        <button id="btn-health" type="button" class="btn btn-secondary">Comprobar</button>
+      </div>
+      <pre id="health-output" class="output">Sin consultar.</pre>
+    </section>
+
+    <section class="card">
+      <h2>Acceso a LogixPay-API</h2>
+      <form id="login-form" autocomplete="off">
+        <div class="grid-form">
+          <label>
+            Usuario
+            <input id="username" type="text" required placeholder="transportista_demo">
+          </label>
+          <label>
+            Contraseña
+            <input id="password" type="password" required placeholder="••••••••">
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn btn-primary">Iniciar sesión</button>
+          <button id="btn-logout" type="button" class="btn btn-secondary" disabled>Cerrar sesión</button>
+        </div>
+      </form>
+      <p id="auth-message" class="status-msg"></p>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>Liquidaciones protegidas</h2>
+        <button id="btn-liquidaciones" type="button" class="btn btn-primary">Consultar liquidaciones</button>
+      </div>
+      <p id="liq-message" class="status-msg"></p>
+      <div class="table-wrap">
+        <table id="liq-table" hidden>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Guía</th>
+              <th>Ruta</th>
+              <th>Monto (CLP)</th>
+              <th>Estado</th>
+              <th>Fecha</th>
+            </tr>
+          </thead>
+          <tbody id="liq-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
