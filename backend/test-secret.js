@@ -1,0 +1,1 @@
+const fakeKey = "AKIAIOSFODNN7EXAMPLE";
