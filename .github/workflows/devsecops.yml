@@ -1,3 +1,7 @@
+permissions:
+  contents: read
+  packages: write
+
 name: FinLogix DevSecOps Pipeline
 
 on:
