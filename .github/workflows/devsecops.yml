@@ -1,0 +1,194 @@
+name: FinLogix DevSecOps Pipeline
+
+on:
+  push:
+    branches: ['**']
+
+env:
+  REGISTRY: ghcr.io/alvaromardones05
+  FRONTEND_IMAGE: finlogix-frontend
+  BACKEND_IMAGE: finlogix-backend
+  STACK_NAME: finlogix-stack
+  TEMPLATE_FILE: infra/template.yaml
+  AWS_REGION: us-east-1
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  gitleaks:
+    name: Gate 1 - Gitleaks (Secretos)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout completo del historial
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ejecutar Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  iac-scan:
+    name: Gate 2 - Checkov (CloudFormation)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Auditar plantilla CloudFormation
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          file: ${{ env.TEMPLATE_FILE }}
+          framework: cloudformation
+          soft_fail: false
+
+  build-and-trivy:
+    name: Gate 3 - Build + Trivy + Push GHCR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Build Frontend (no-root)
+        run: docker build -t ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:${{ github.sha }} ./frontend
+
+      - name: Build Backend (no-root)
+        run: docker build -t ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:${{ github.sha }} ./backend
+
+      - name: Trivy Scan - Frontend (CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Trivy Scan - Backend (CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Login en GHCR (solo en main)
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push imágenes a GHCR (solo en main)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          docker push ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+          docker push ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+
+  deploy:
+    name: Deploy CloudFormation + SSM Refresh
+    runs-on: ubuntu-latest
+    needs: [gitleaks, iac-scan, build-and-trivy]
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales temporales AWS Academy
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Limpiar ROLLBACK_COMPLETE si existe
+        run: |
+          STATUS=$(aws cloudformation describe-stacks \
+            --stack-name "${{ env.STACK_NAME }}" \
+            --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "NOT_FOUND")
+          echo "Estado actual del stack: $STATUS"
+          if [ "$STATUS" = "ROLLBACK_COMPLETE" ]; then
+            aws cloudformation delete-stack --stack-name "${{ env.STACK_NAME }}"
+            aws cloudformation wait stack-delete-complete --stack-name "${{ env.STACK_NAME }}"
+          fi
+
+      - name: Desplegar CloudFormation
+        run: |
+          aws cloudformation deploy \
+            --stack-name "${{ env.STACK_NAME }}" \
+            --template-file "${{ env.TEMPLATE_FILE }}" \
+            --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              RegistryType=PUBLIC \
+              ImageRegistry="${{ env.REGISTRY }}" \
+              ImageTag="${{ github.sha }}" \
+              CreateCloudTrail=true \
+              CreateIamRole=false \
+              ExistingInstanceProfileName=LabInstanceProfile
+
+      - name: Actualizar contenedores vía SSM Run Command (espera real)
+        run: |
+          set -euo pipefail
+          INSTANCE_IDS=$(aws ec2 describe-instances \
+            --filters "Name=tag:Name,Values=finlogix-node-a,finlogix-node-b" \
+                      "Name=instance-state-name,Values=running" \
+            --query "Reservations[].Instances[].InstanceId" \
+            --output text)
+
+          echo "Instancias objetivo: $INSTANCE_IDS"
+          if [ -z "$INSTANCE_IDS" ]; then
+            echo "ERROR: No se encontraron instancias finlogix-node-a / finlogix-node-b en ejecución."
+            exit 1
+          fi
+
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --instance-ids $INSTANCE_IDS \
+            --parameters 'commands=["/usr/local/bin/finlogix-refresh.sh"]' \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM CommandId: $COMMAND_ID"
+
+          FAILED=0
+          for ID in $INSTANCE_IDS; do
+            echo "Esperando resultado en instancia $ID..."
+            STATUS="Pending"
+            for i in $(seq 1 30); do
+              STATUS=$(aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$ID" \
+                --query "Status" \
+                --output text 2>/dev/null || echo "Pending")
+              if [ "$STATUS" = "Success" ] || [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+                break
+              fi
+              sleep 5
+            done
+
+            echo "Instancia $ID -> Estado final: $STATUS"
+            aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$ID" \
+              --query "StandardOutputContent" --output text || true
+
+            if [ "$STATUS" != "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$ID" \
+                --query "StandardErrorContent" --output text || true
+              FAILED=1
+            fi
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "ERROR: El refresh por SSM falló en al menos una instancia."
+            exit 1
+          fi

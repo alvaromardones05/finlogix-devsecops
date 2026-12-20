@@ -1,0 +1,685 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  FinLogix Austral SpA - Plataforma LogixPortal + LogixPay-API en AWS.
+  VPC 10.20.0.0/16 Multi-AZ, ALB, 2 nodos (1 por AZ), Secrets Manager,
+  S3 privado/cifrado/versionado y CloudTrail opcional.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: finlogix
+    AllowedPattern: "^[a-z0-9-]{3,20}$"
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI Amazon Linux 2023 (verificar la ruta con la CLI antes de desplegar)
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  RegistryType:
+    Type: String
+    Default: PUBLIC
+    AllowedValues: [ECR, PUBLIC]
+    Description: ECR (login con rol) o PUBLIC (GHCR/Docker Hub con paquete publico)
+  ImageRegistry:
+    Type: String
+    Description: "Ej: 123456789012.dkr.ecr.us-east-1.amazonaws.com o ghcr.io/usuario"
+  ImageTag:
+    Type: String
+    Description: Tag de la imagen (github.sha)
+  FrontendRepo:
+    Type: String
+    Default: finlogix-frontend
+  BackendRepo:
+    Type: String
+    Default: finlogix-backend
+  FrontendPort:
+    Type: Number
+    Default: 8080
+  BackendPort:
+    Type: Number
+    Default: 3000
+  CreateIamRole:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: false = usar el instance profile existente de Academy (LabInstanceProfile)
+  ExistingInstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+  CreateCloudTrail:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+
+Conditions:
+  CreateRole: !Equals [!Ref CreateIamRole, "true"]
+  CreateTrail: !Equals [!Ref CreateCloudTrail, "true"]
+  UseEcr: !Equals [!Ref RegistryType, ECR]
+
+Resources:
+  # ---------------------------------------------------------------- Red
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-vpc" }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-igw" }
+
+  IgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Sub "${AWS::Region}a"
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-a" }
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Sub "${AWS::Region}b"
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-b" }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-rt" }
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  RouteAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  RouteAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # ---------------------------------------------------- Security Groups
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_260
+            comment: "ALB publico: HTTP 80 abierto a internet por diseno (sin dominio ni certificado en el laboratorio)"
+    Properties:
+      GroupDescription: ALB publico - solo HTTP 80
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP publico hacia el ALB
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: !Ref FrontendPort
+          ToPort: !Ref FrontendPort
+          CidrIp: 10.20.0.0/16
+          Description: ALB hacia frontend (dentro de la VPC)
+        - IpProtocol: tcp
+          FromPort: !Ref BackendPort
+          ToPort: !Ref BackendPort
+          CidrIp: 10.20.0.0/16
+          Description: ALB hacia API (dentro de la VPC)
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-alb-sg" }
+
+  NodeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nodos de aplicacion - solo trafico desde el SG del ALB
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS saliente (docker pull, dnf, Secrets Manager, SSM)
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-node-sg" }
+
+  NodeIngressFrontend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref NodeSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref FrontendPort
+      ToPort: !Ref FrontendPort
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: Frontend solo desde el SG del ALB
+
+  NodeIngressBackend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref NodeSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref BackendPort
+      ToPort: !Ref BackendPort
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: API solo desde el SG del ALB
+
+  # ------------------------------------------------------------ Secretos
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV2_AWS_57
+            comment: "Rotacion manual: limitacion documentada en Paso 6 (sin Lambda de rotacion en Academy)"
+    Properties:
+      Description: Clave de firma JWT generada automaticamente (JSON con clave jwt_secret)
+      GenerateSecretString:
+        SecretStringTemplate: '{"app":"logixpay"}'
+        GenerateStringKey: jwt_secret
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  DemoCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV2_AWS_57
+            comment: "Credencial de demostracion; rotacion manual documentada en Paso 6"
+    Properties:
+      Description: Usuario y clave de demo para POST /api/v1/auth/login
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"transportista"}'
+        GenerateStringKey: password
+        PasswordLength: 20
+        ExcludePunctuation: true
+
+  ImageTagParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/image-tag"
+      Type: String
+      Value: !Ref ImageTag
+      Description: Tag vigente de las imagenes (no sensible); lo leen los nodos en cada boot
+
+  # ------------------------------------------------------------------ S3
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: "Sin bucket de access logs en el alcance del laboratorio"
+          - id: CKV_AWS_144
+            comment: "Replicacion cross-region fuera de alcance (region unica, ver Paso 6)"
+          - id: CKV2_AWS_62
+            comment: "Notificaciones de eventos no requeridas"
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-artifacts" }
+
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt ArtifactsBucket.Arn
+              - !Sub "${ArtifactsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ----------------------------------------------------------------- IAM
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: !Sub "${ProjectName}-least-privilege"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadOwnSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref JwtSecret
+                  - !Ref DemoCredentialsSecret
+              - Sid: ReadImageTag
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/image-tag"
+              - Sid: ProjectBucketOnly
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${ArtifactsBucket.Arn}/*"
+              - Sid: ProjectBucketList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ArtifactsBucket.Arn
+              - !If
+                - UseEcr
+                - Sid: EcrAuth
+                  Effect: Allow
+                  Action: ecr:GetAuthorizationToken
+                  Resource: "*"
+                - !Ref AWS::NoValue
+              - !If
+                - UseEcr
+                - Sid: EcrPull
+                  Effect: Allow
+                  Action:
+                    - ecr:BatchGetImage
+                    - ecr:GetDownloadUrlForLayer
+                    - ecr:BatchCheckLayerAvailability
+                  Resource:
+                    - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${FrontendRepo}"
+                    - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${BackendRepo}"
+                - !Ref AWS::NoValue
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: CreateRole
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  # ----------------------------------------------------------------- ALB
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_150
+            comment: "Deletion protection desactivada para poder eliminar el stack y no gastar creditos"
+          - id: CKV_AWS_91
+            comment: "Access logs requieren bucket adicional; fuera de alcance del laboratorio"
+          - id: CKV2_AWS_28
+            comment: "Sin WAF L7 en el laboratorio; brecha documentada en Paso 6"
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-alb" }
+
+  FrontendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: !Ref FrontendPort
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+      Targets:
+        - { Id: !Ref NodeA, Port: !Ref FrontendPort }
+        - { Id: !Ref NodeB, Port: !Ref FrontendPort }
+
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: !Ref BackendPort
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+      Targets:
+        - { Id: !Ref NodeA, Port: !Ref BackendPort }
+        - { Id: !Ref NodeB, Port: !Ref BackendPort }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_2
+            comment: "HTTP sin TLS: no hay dominio ni certificado en el laboratorio (brecha en Paso 6)"
+          - id: CKV_AWS_103
+            comment: "Sin listener HTTPS, no aplica politica TLS 1.2"
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTargetGroup
+
+  BackendRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/api/*", "/health"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+  # ---------------------------------------------------------------- EC2
+  NodeA:
+    Type: AWS::EC2::Instance
+    DependsOn: [ImageTagParameter, IgwAttachment, PublicRoute]
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_135
+            comment: "t3.micro no soporta/justifica EBS optimizado en laboratorio"
+          - id: CKV_AWS_126
+            comment: "Monitoreo detallado genera costo; fuera de alcance"
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref NodeSecurityGroup]
+      IamInstanceProfile: !If [CreateRole, !Ref InstanceProfile, !Ref ExistingInstanceProfileName]
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 12
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-node-a" }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y docker
+          systemctl enable --now docker
+
+          cat > /etc/finlogix.env <<EOF
+          REGION=${AWS::Region}
+          REGISTRY=${ImageRegistry}
+          REGISTRY_TYPE=${RegistryType}
+          FRONTEND_REPO=${FrontendRepo}
+          BACKEND_REPO=${BackendRepo}
+          TAG_PARAM=/${ProjectName}/image-tag
+          JWT_SECRET_ARN=${JwtSecret}
+          DEMO_SECRET_ARN=${DemoCredentialsSecret}
+          FRONTEND_PORT=${FrontendPort}
+          BACKEND_PORT=${BackendPort}
+          EOF
+
+          cat > /usr/local/bin/finlogix-refresh.sh <<'EOF'
+          #!/bin/bash
+          # Se ejecuta en cada boot (per-boot) y puede invocarse por SSM Run Command
+          set -euxo pipefail
+          . /etc/finlogix.env
+          TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+          AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+          IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+          TAG=$(aws ssm get-parameter --name "$TAG_PARAM" --region "$REGION" --query Parameter.Value --output text)
+          if [ "$REGISTRY_TYPE" = "ECR" ]; then
+            aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+          fi
+          docker pull "$REGISTRY/$FRONTEND_REPO:$TAG"
+          docker pull "$REGISTRY/$BACKEND_REPO:$TAG"
+          docker rm -f frontend api 2>/dev/null || true
+          docker run -d --name frontend --restart always \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -p "$FRONTEND_PORT:8080" "$REGISTRY/$FRONTEND_REPO:$TAG"
+          docker run -d --name api --restart always \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -e PORT="$BACKEND_PORT" -e AWS_REGION="$REGION" \
+            -e JWT_SECRET_ARN="$JWT_SECRET_ARN" -e DEMO_SECRET_ARN="$DEMO_SECRET_ARN" \
+            -e INSTANCE_AZ="$AZ" -e INSTANCE_ID="$IID" \
+            -p "$BACKEND_PORT:$BACKEND_PORT" "$REGISTRY/$BACKEND_REPO:$TAG"
+          EOF
+          chmod +x /usr/local/bin/finlogix-refresh.sh
+          ln -sf /usr/local/bin/finlogix-refresh.sh /var/lib/cloud/scripts/per-boot/finlogix.sh
+          /usr/local/bin/finlogix-refresh.sh
+
+  NodeB:
+    Type: AWS::EC2::Instance
+    DependsOn: [ImageTagParameter, IgwAttachment, PublicRoute]
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_135
+            comment: "t3.micro no soporta/justifica EBS optimizado en laboratorio"
+          - id: CKV_AWS_126
+            comment: "Monitoreo detallado genera costo; fuera de alcance"
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetB
+      SecurityGroupIds: [!Ref NodeSecurityGroup]
+      IamInstanceProfile: !If [CreateRole, !Ref InstanceProfile, !Ref ExistingInstanceProfileName]
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 12
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-node-b" }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y docker
+          systemctl enable --now docker
+
+          cat > /etc/finlogix.env <<EOF
+          REGION=${AWS::Region}
+          REGISTRY=${ImageRegistry}
+          REGISTRY_TYPE=${RegistryType}
+          FRONTEND_REPO=${FrontendRepo}
+          BACKEND_REPO=${BackendRepo}
+          TAG_PARAM=/${ProjectName}/image-tag
+          JWT_SECRET_ARN=${JwtSecret}
+          DEMO_SECRET_ARN=${DemoCredentialsSecret}
+          FRONTEND_PORT=${FrontendPort}
+          BACKEND_PORT=${BackendPort}
+          EOF
+
+          cat > /usr/local/bin/finlogix-refresh.sh <<'EOF'
+          #!/bin/bash
+          # Se ejecuta en cada boot (per-boot) y puede invocarse por SSM Run Command
+          set -euxo pipefail
+          . /etc/finlogix.env
+          TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+          AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+          IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+          TAG=$(aws ssm get-parameter --name "$TAG_PARAM" --region "$REGION" --query Parameter.Value --output text)
+          if [ "$REGISTRY_TYPE" = "ECR" ]; then
+            aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+          fi
+          docker pull "$REGISTRY/$FRONTEND_REPO:$TAG"
+          docker pull "$REGISTRY/$BACKEND_REPO:$TAG"
+          docker rm -f frontend api 2>/dev/null || true
+          docker run -d --name frontend --restart always \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -p "$FRONTEND_PORT:8080" "$REGISTRY/$FRONTEND_REPO:$TAG"
+          docker run -d --name api --restart always \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -e PORT="$BACKEND_PORT" -e AWS_REGION="$REGION" \
+            -e JWT_SECRET_ARN="$JWT_SECRET_ARN" -e DEMO_SECRET_ARN="$DEMO_SECRET_ARN" \
+            -e INSTANCE_AZ="$AZ" -e INSTANCE_ID="$IID" \
+            -p "$BACKEND_PORT:$BACKEND_PORT" "$REGISTRY/$BACKEND_REPO:$TAG"
+          EOF
+          chmod +x /usr/local/bin/finlogix-refresh.sh
+          ln -sf /usr/local/bin/finlogix-refresh.sh /var/lib/cloud/scripts/per-boot/finlogix.sh
+          /usr/local/bin/finlogix-refresh.sh
+
+  # ---------------------------------------------------------- CloudTrail
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateTrail
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: "Bucket de logs de auditoria; sin access logs adicionales"
+          - id: CKV_AWS_144
+            comment: "Sin replicacion cross-region (region unica, Paso 6)"
+          - id: CKV2_AWS_62
+            comment: "Notificaciones de eventos no requeridas"
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateTrail
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt TrailBucket.Arn
+              - !Sub "${TrailBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Condition: CreateTrail
+    DependsOn: TrailBucketPolicy
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_35
+            comment: "Cifrado SSE-S3 en el bucket; KMS propio restringido en Academy"
+          - id: CKV_AWS_252
+            comment: "Sin SNS topic en el alcance del laboratorio"
+          - id: CKV_AWS_67
+            comment: "Trail de la region del laboratorio; multi-region fuera de alcance"
+    Properties:
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      EnableLogFileValidation: true
+      IncludeGlobalServiceEvents: true
+      IsMultiRegionTrail: false
+
+Outputs:
+  AlbDnsName:
+    Description: DNS publico del ALB (probar /, /health, /api/v1/liquidaciones)
+    Value: !GetAtt LoadBalancer.DNSName
+  NodeAInstanceId:
+    Value: !Ref NodeA
+  NodeBInstanceId:
+    Value: !Ref NodeB
+  NodeAPublicIp:
+    Description: Para la Prueba 3 (acceso directo saltandose el ALB)
+    Value: !GetAtt NodeA.PublicIp
+  NodeBPublicIp:
+    Value: !GetAtt NodeB.PublicIp
+  ArtifactsBucketName:
+    Value: !Ref ArtifactsBucket
+  JwtSecretArn:
+    Value: !Ref JwtSecret
+  DemoCredentialsSecretArn:
+    Value: !Ref DemoCredentialsSecret
+  BackendTargetGroupArn:
+    Value: !Ref BackendTargetGroup

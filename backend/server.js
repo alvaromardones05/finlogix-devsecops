@@ -14,9 +14,9 @@ app.use(express.json({ limit: '16kb' }));
 
 const PORT = Number(process.env.PORT || 3000);
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
-const JWT_SECRET_ID = process.env.JWT_SECRET_ID || 'finlogix/jwt-secret';
-const DEMO_USER_SECRET_ID = process.env.DEMO_USER_SECRET_ID || 'finlogix/demo-user';
-const AZ = process.env.AZ || 'local';
+const JWT_SECRET_ARN = process.env.JWT_SECRET_ARN || 'finlogix/jwt-secret';
+const DEMO_SECRET_ARN = process.env.DEMO_SECRET_ARN || 'finlogix/demo-user';
+const AZ = process.env.INSTANCE_AZ || process.env.AZ || 'local';
 const INSTANCE_ID = process.env.INSTANCE_ID || 'local';
 const DEV_MODE = process.env.DEV_MODE === 'true';
 
@@ -83,8 +83,8 @@ async function getSecrets() {
   }
 
   const [jwtObj, userObj] = await Promise.all([
-    fetchJsonSecret(JWT_SECRET_ID),
-    fetchJsonSecret(DEMO_USER_SECRET_ID),
+    fetchJsonSecret(JWT_SECRET_ARN),
+    fetchJsonSecret(DEMO_SECRET_ARN),
   ]);
 
   if (!jwtObj.jwt_secret || typeof jwtObj.jwt_secret !== 'string') {
