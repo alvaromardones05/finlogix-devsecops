@@ -1,12 +1,12 @@
-permissions:
-  contents: read
-  packages: write
-
 name: FinLogix DevSecOps Pipeline
 
 on:
   push:
     branches: ['**']
+
+permissions:
+  contents: read
+  packages: write
 
 env:
   REGISTRY: ghcr.io/alvaromardones05
@@ -15,10 +15,6 @@ env:
   STACK_NAME: finlogix-stack
   TEMPLATE_FILE: infra/template.yaml
   AWS_REGION: us-east-1
-
-permissions:
-  contents: read
-  packages: write
 
 jobs:
   gitleaks:
